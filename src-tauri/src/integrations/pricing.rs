@@ -2,31 +2,71 @@ use super::*;
 use serde::Serialize;
 use std::collections::{BTreeMap,BTreeSet,HashSet};
 
-const REFERENCE_VERSION:&str="2026-11-18";
+// USD per million tokens, Standard short context. https://developers.openai.com/api/docs/pricing
+// Append one batch per update. The index is persisted as pricing_revision.
+struct PriceBatch {
+    checked_on: &'static str,
+    rates: &'static [(&'static str, f64, f64, f64)],
+}
+const BATCHES: &[PriceBatch] = &[
+    PriceBatch { checked_on: "2026-09-15", rates: &[
+        ("gpt-6-astra", 10., 1., 50.),
+        ("gpt-5.6-sol", 4., 0.4, 20.),
+        ("gpt-5.6-terra", 2., 0.2, 12.),
+        ("gpt-5.6-luna", 0.2, 0.02, 1.2),
+    ]},
+    PriceBatch { checked_on: "2026-09-29", rates: &[
+        ("gpt-6-sol", 2., 0.2, 10.),
+        ("gpt-6-luna", 0.1, 0.01, 0.5),
+    ]},
+    PriceBatch { checked_on: "2026-09-30", rates: &[
+        ("gpt-6.1-sol", 2., 0.1, 10.),
+    ]},
+    PriceBatch { checked_on: "2026-11-18", rates: &[
+        ("gpt-6.2-astra", 8., 0.4, 40.),
+        ("gpt-6.2-sol", 2., 0.1, 10.),
+    ]},
+    PriceBatch { checked_on: "2026-12-12", rates: &[
+        ("gpt-6.3-astra", 8., 0.4, 40.),
+        ("gpt-6.1-terra", 1., 0.05, 5.),
+    ]},
+];
+const REVISION: u32 = (BATCHES.len() - 1) as u32;
+const REFERENCE_VERSION: &str = BATCHES[REVISION as usize].checked_on;
+
+fn rates_from(first: usize) -> impl Iterator<Item = PriceRate> {
+    BATCHES.iter().skip(first).flat_map(|batch| batch.rates.iter())
+        .map(|&(model, input, cached, output)| PriceRate {
+            source: "codex".into(), model: model.into(), input, cached, output,
+        })
+}
+pub fn default_rates() -> Vec<PriceRate> {
+    rates_from(0).collect()
+}
 fn key(r:&PriceRate)->String{serde_json::to_string(&(&r.source,&r.model)).unwrap()}
 fn same_price(a:&PriceRate,b:&PriceRate)->bool{a.input==b.input&&a.cached==b.cached&&a.output==b.output}
-fn checked_on(model:&str)->&'static str{match model{"gpt-6.2-astra"|"gpt-6.2-sol"=>"2026-11-18","gpt-6.1-sol"=>"2026-09-30","gpt-6-sol"|"gpt-6-luna"=>"2026-09-29",_=>"2026-09-15"}}
+fn checked_on(model: &str) -> Option<&'static str> {
+    BATCHES.iter().find(|batch| batch.rates.iter().any(|r| r.0 == model)).map(|b| b.checked_on)
+}
 fn custom(d:&Data,r:&PriceRate)->bool{!default_rates().iter().any(|p|p.source==r.source&&p.model==r.model&&same_price(p,r))||d.pricing_custom.as_ref().is_some_and(|keys|keys.contains(&key(r)))}
 
-// USD / 1M tokens; Standard short-context reference prices. Sol/Luna checked 2026-09-29.
-// https://developers.openai.com/api/docs/pricing
-// GPT-6.1 Sol checked 2026-09-30: https://developers.openai.com/api/docs/models/gpt-6.1-sol
-pub fn default_rates()->Vec<PriceRate>{
-    [("gpt-6-astra",10.,1.,50.),("gpt-5.6-sol",4.,0.4,20.),("gpt-5.6-terra",2.,0.2,12.),("gpt-5.6-luna",0.2,0.02,1.2),("gpt-6-sol",2.,0.2,10.),("gpt-6-luna",0.1,0.01,0.5),("gpt-6.1-sol",2.,0.1,10.),
-     ("gpt-6.2-astra",8.,0.4,40.),("gpt-6.2-sol",2.,0.1,10.)]
-        .into_iter().map(|(model,input,cached,output)|PriceRate{source:"codex".into(),model:model.into(),input,cached,output}).collect()
-}
-// Add newly supported models once. Never replace a custom rate or restore a
-// rate the user deliberately removes after this migration.
-pub fn migrate(d:&mut Data)->bool{
-    let origins_missing=d.pricing_custom.is_none();
-    if origins_missing{d.pricing_custom=Some(d.price_rates.iter().filter(|r|custom(d,r)).map(key).collect());}
-    if d.pricing_revision>=3{return origins_missing;}
-    for rate in default_rates(){
-        let introduced=match rate.model.as_str(){"gpt-6-sol"|"gpt-6-luna"=>1,"gpt-6.1-sol"=>2,"gpt-6.2-astra"|"gpt-6.2-sol"=>3,_=>0};
-        if d.pricing_revision<introduced&&d.price_rates.len()<100&&!d.price_rates.iter().any(|r|r.source==rate.source&&r.model==rate.model){d.price_rates.push(rate);}
+// Add only newer batches. Keep user prices, including zero, and past removals.
+pub fn migrate(d: &mut Data) -> bool {
+    let origins_missing = d.pricing_custom.is_none();
+    if origins_missing {
+        d.pricing_custom = Some(d.price_rates.iter().filter(|r| custom(d, r)).map(key).collect());
     }
-    d.pricing_revision=3;true
+    if d.pricing_revision >= REVISION {
+        return origins_missing;
+    }
+    for rate in rates_from(d.pricing_revision as usize + 1) {
+        if d.price_rates.len() >= 100 { break; }
+        if !d.price_rates.iter().any(|r| r.source == rate.source && r.model == rate.model) {
+            d.price_rates.push(rate);
+        }
+    }
+    d.pricing_revision = REVISION;
+    true
 }
 fn save_rates(d:&mut Data,rates:Vec<PriceRate>){
     let keys=rates.iter().filter(|r|custom(d,r)||!d.price_rates.iter().any(|p|p.source==r.source&&p.model==r.model&&same_price(p,r))).map(key).collect::<BTreeSet<_>>();
@@ -69,7 +109,7 @@ pub fn summarize(d:&Data,today:&str,first:&str)->Value{
     for r in &d.usage{if r.day.as_str()<first||r.day.as_str()>today{continue;}let rate=rates.get(&(r.source.as_str(),r.model.as_str())).copied();week.add(r,rate);if r.day==today{day.add(r,rate);let m=today_models.entry((&r.source,&r.model)).or_default();m.tokens.add(&r.tokens);m.total.add(r,rate);}models.entry((&r.source,&r.model)).or_default().add(r,rate);}
     json!({"today":day,"week":week,"models":models.into_iter().map(|((source,model),total)|json!({"source":source,"model":model,"total":total})).collect::<Vec<_>>(),
         "todayModels":today_models.into_iter().map(|((source,model),m)|json!({"source":source,"model":model,"tokens":m.tokens,"total":m.total})).collect::<Vec<_>>(),"rates":d.price_rates,"updatedAt":d.pricing_updated_at,
-        "referenceRates":default_rates(),"referenceVersion":REFERENCE_VERSION,"rateOrigins":d.price_rates.iter().map(|r|json!({"source":r.source,"model":r.model,"kind":if custom(d,r){"custom"}else{"reference"},"checkedOn":if custom(d,r){None}else{Some(checked_on(&r.model))}})).collect::<Vec<_>>()})
+        "referenceRates":default_rates(),"referenceVersion":REFERENCE_VERSION,"rateOrigins":d.price_rates.iter().map(|r|json!({"source":r.source,"model":r.model,"kind":if custom(d,r){"custom"}else{"reference"},"checkedOn":if custom(d,r){None}else{checked_on(&r.model)}})).collect::<Vec<_>>()})
 }
 #[tauri::command]
 pub async fn update_price_rates(window:WebviewWindow,app:tauri::AppHandle,rates:Vec<PriceRate>)->Result<Value,String>{
@@ -125,14 +165,14 @@ pub async fn supplement_price_rates(window:WebviewWindow,app:tauri::AppHandle)->
     #[test]fn cache_and_reasoning_are_not_double_counted(){let mut d=Data::default();d.usage.push(row("gpt-6-astra"));let v=summarize(&d,"2026-09-15","2026-09-09");assert!((v["today"]["usd"].as_f64().unwrap()-11.4).abs()<1e-9);}
     #[test]fn unknown_invalid_and_zero_price_are_distinct(){let mut d=Data::default();d.usage.push(row("unknown"));assert!(summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].is_null());d.usage.push(row("gpt-6-astra"));d.usage[1].tokens.cached=2_000_000;let v=summarize(&d,"2026-09-15","2026-09-09");assert_eq!(v["today"]["unpriced"],1);assert_eq!(v["today"]["invalid"],1);d.price_rates.push(PriceRate{source:"codex".into(),model:"unknown".into(),input:0.,cached:0.,output:0.});assert_eq!(summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"],0.);}
     #[test]fn source_and_date_scopes_and_repricing(){let mut d=Data::default();d.usage.push(row("gpt-6-astra"));let mut other=row("gpt-6-astra");other.source="other".into();d.usage.push(other);let mut old=row("gpt-6-astra");old.day="2026-09-08".into();d.usage.push(old);let v=summarize(&d,"2026-09-15","2026-09-09");assert_eq!(v["week"]["records"],2);assert_eq!(v["week"]["unpriced"],1);d.price_rates[0].output=100.;assert!((summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].as_f64().unwrap()-16.4).abs()<1e-9);}
-    #[test]fn legacy_defaults_and_price_validation(){let d:Data=serde_json::from_str("{}").unwrap();assert_eq!(d.price_rates.len(),9);let mut rates=default_rates();rates.push(rates[0].clone());assert!(!valid_rates(&rates));rates.pop();rates[0].input=f64::NAN;assert!(!valid_rates(&rates));assert!(valid_rates(&[]));}
+    #[test]fn legacy_defaults_and_price_validation(){let d:Data=serde_json::from_str("{}").unwrap();assert_eq!(d.price_rates.len(),default_rates().len());let mut rates=default_rates();rates.push(rates[0].clone());assert!(!valid_rates(&rates));rates.pop();rates[0].input=f64::NAN;assert!(!valid_rates(&rates));assert!(valid_rates(&[]));}
     #[test]fn migration_prices_old_usage_without_overwriting_custom_prices(){
         let mut d=Data::default();d.price_rates.truncate(4);d.usage.push(row("gpt-6-luna"));
         assert!(summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].is_null());
-        assert!(migrate(&mut d));assert_eq!(d.price_rates.len(),9);assert!((summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].as_f64().unwrap()-0.114).abs()<1e-9);
-        d.price_rates.retain(|r|r.model!="gpt-6-luna");assert!(!migrate(&mut d));assert_eq!(d.price_rates.len(),8);
+        assert!(migrate(&mut d));assert_eq!(d.price_rates.len(),default_rates().len());assert!((summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].as_f64().unwrap()-0.114).abs()<1e-9);
+        d.price_rates.retain(|r|r.model!="gpt-6-luna");assert!(!migrate(&mut d));assert_eq!(d.price_rates.len(),default_rates().len()-1);
         let mut d=Data::default();d.price_rates[5].input=8.;migrate(&mut d);assert_eq!(d.price_rates[5].input,8.);
-        let restored:Data=serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();assert_eq!(restored.pricing_revision,3);
+        let restored:Data=serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();assert_eq!(restored.pricing_revision,REVISION);
     }
     #[test]
     fn revision_two_reprices_existing_gpt62_usage() {
@@ -148,10 +188,43 @@ pub async fn supplement_price_rates(window:WebviewWindow,app:tauri::AppHandle)->
         assert!((after["today"]["usd"].as_f64().unwrap() - 11.2).abs() < 1e-9);
         assert!(!migrate(&mut d));
     }
+    #[test]
+    fn revision_three_reprices_retained_usage_and_preserves_user_choices() {
+        let mut d = Data::default();
+        d.pricing_revision = 3;
+        d.pricing_custom = Some(BTreeSet::new());
+        d.price_rates.truncate(9);
+        d.price_rates.retain(|r| r.model != "gpt-6.2-sol");
+        d.usage = vec![row("gpt-6.3-astra"), row("gpt-6.1-terra"), row("codex-auto-review")];
+        let snapshot = |d: &Data| summarize(d, "2026-09-15", "2026-09-09");
+        let before = snapshot(&d);
+        assert_eq!(before["today"]["unpriced"], 3);
+        assert!(migrate(&mut d));
+        let after = snapshot(&d);
+        assert_eq!(after["today"]["unpriced"], 1);
+        assert_eq!(after["week"]["unpriced"], 1);
+        assert!((after["today"]["usd"].as_f64().unwrap() - 10.08).abs() < 1e-9);
+        assert_eq!(amount(&d.usage[0], &d.price_rates), Some(8.96));
+        assert_eq!(amount(&d.usage[1], &d.price_rates), Some(1.12));
+        assert_eq!(amount(&row("gpt-6.2-sol"), &d.price_rates), None);
+        assert_eq!(checked_on("gpt-6.3-astra"), Some("2026-12-12"));
+        assert!(!migrate(&mut d));
+        for input in [0., 7.] {
+            let mut old = Data::default();
+            old.pricing_revision = 3;
+            old.price_rates.truncate(9);
+            let mut rates = old.price_rates.clone();
+            rates.push(PriceRate { source: "codex".into(), model: "gpt-6.3-astra".into(), input, cached: 0., output: 0. });
+            save_rates(&mut old, rates);
+            assert!(migrate(&mut old));
+            assert!(valid_rates(&old.price_rates));
+            assert_eq!(amount(&d.usage[0], &old.price_rates), Some(0.6 * input));
+        }
+    }
     #[test]fn revision_one_adds_sol61_and_reprices_retained_usage(){
         let mut d=Data::default();d.pricing_revision=1;d.price_rates.retain(|r|!matches!(r.model.as_str(),"gpt-6.1-sol"|"gpt-6-luna"));d.usage.push(row("gpt-6.1-sol"));
         assert!(summarize(&d,"2026-09-15","2026-09-09")["today"]["usd"].is_null());
-        assert!(migrate(&mut d));assert_eq!(d.pricing_revision,3);assert!(!d.price_rates.iter().any(|r|r.model=="gpt-6-luna"));
+        assert!(migrate(&mut d));assert_eq!(d.pricing_revision,REVISION);assert!(!d.price_rates.iter().any(|r|r.model=="gpt-6-luna"));
         let v=summarize(&d,"2026-09-15","2026-09-09");assert_eq!(v["today"]["usd"],2.24);assert_eq!(v["week"]["unpriced"],0);assert_eq!(amount(&d.usage[0],&d.price_rates),Some(2.24));
         assert_eq!(amount(&row("gpt-6-sol"),&d.price_rates),Some(2.28));
         d.price_rates.retain(|r|r.model!="gpt-6.1-sol");
@@ -161,7 +234,7 @@ pub async fn supplement_price_rates(window:WebviewWindow,app:tauri::AppHandle)->
         for revision in [0,1]{for input in [0.,8.]{
             let mut d=Data::default();d.pricing_revision=revision;
             let p=d.price_rates.iter_mut().find(|r|r.model=="gpt-6.1-sol").unwrap();p.input=input;p.cached=0.;p.output=0.;d.pricing_updated_at=Some(42);
-            assert!(migrate(&mut d));assert_eq!(d.price_rates.len(),9);assert_eq!(amount(&row("gpt-6.1-sol"),&d.price_rates),Some(0.6*input));assert_eq!(d.pricing_updated_at,Some(42));
+            assert!(migrate(&mut d));assert_eq!(d.price_rates.len(),default_rates().len());assert_eq!(amount(&row("gpt-6.1-sol"),&d.price_rates),Some(0.6*input));assert_eq!(d.pricing_updated_at,Some(42));
         }}
     }
     #[test]fn price_migration_respects_capacity_and_exact_model_and_source(){
